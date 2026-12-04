@@ -5,7 +5,7 @@ export LC_ALL=C
 
 usage() {
   printf '%s\n' \
-    'Usage: ./emit-status.sh --state=STATE [--app=NAME] [--msg=TEXT]' \
+    'Usage: ./emit-status.sh --state=STATE [--app=NAME] [--title=TEXT] [--msg=TEXT]' \
     'States: idle, working, done, blocked, error, clear' \
     'Run in a Rex pane without redirecting stdout.'
 }
@@ -15,16 +15,27 @@ fail() {
   exit 2
 }
 
+encode_text() {
+  case "$2" in
+    *[[:cntrl:]]*) fail "--$1 must be single-line text without control characters" ;;
+  esac
+  [ "${#2}" -le "$3" ] || fail "--$1 must be at most $3 bytes"
+  encoded=$(printf '%s' "$2" | base64)
+  printf '%s' "$encoded" | tr -d '\n'
+}
+
 state=
 app=rex-disc-poc
+title=
 msg=
 for arg in "$@"; do
   case "$arg" in
     --state=*) state=${arg#--state=} ;;
     --app=*) app=${arg#--app=} ;;
+    --title=*) title=${arg#--title=} ;;
     --msg=*) msg=${arg#--msg=} ;;
     -h|--help) usage; exit 0 ;;
-    *) fail 'expected --state=STATE [--app=NAME] [--msg=TEXT]' ;;
+    *) fail 'unexpected argument (see --help)' ;;
   esac
 done
 
@@ -39,13 +50,12 @@ esac
 
 # Use a dedicated test record rather than replacing the pane's root status.
 report="state=$state:id=rex-disc-poc:app=$app"
+if [ -n "$title" ]; then
+  encoded=$(encode_text title "$title" 192)
+  report="$report:title=$encoded"
+fi
 if [ -n "$msg" ]; then
-  case "$msg" in
-    *[[:cntrl:]]*) fail '--msg must be single-line text without control characters' ;;
-  esac
-  [ "${#msg}" -le 2048 ] || fail '--msg must be at most 2048 bytes'
-  encoded=$(printf '%s' "$msg" | base64)
-  encoded=$(printf '%s' "$encoded" | tr -d '\n')
+  encoded=$(encode_text msg "$msg" 2048)
   report="$report:msg=$encoded"
 fi
 
