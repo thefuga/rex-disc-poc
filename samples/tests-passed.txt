@@ -1,0 +1,12 @@
+Mock integration suite (synthetic results)
+
+[PASS] 001 catalog.list: returns items in stable order
+[PASS] 002 catalog.search: matches case-insensitive queries
+[PASS] 003 reports.pagination: returns all 25 rows on the first page
+[PASS] 004 reports.date_filter: includes the whole requested day
+[PASS] 005 exports.csv_header: uses the expected column names
+[PASS] 006 exports.csv_quoting: preserves commas and quotes in values
+[PASS] 007 billing.rounding: rounds totals to the nearest cent
+[PASS] 008 billing.receipt: includes all line items
+
+Tests: 8 total, 8 passed, 0 failed.

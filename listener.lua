@@ -10,6 +10,7 @@ local statuses = {
 }
 local waiting_for = { permission = "Approval", question = "An answer", auth = "Authentication" }
 local terminal = "com.superlogical.terminal"
+local summary_agent = "rex-discord-summary"
 
 local function load_settings()
   local config = {}
@@ -37,20 +38,38 @@ local function load_settings()
 end
 
 local setting = load_settings()
-local debug_enabled = setting("REX_DISCORD_DEBUG") == "1"
+local debug_enabled = setting("REX_DISCORD_DEBUG") ~= "0"
 
-local function debug_log(format, ...)
-  if debug_enabled then
-    -- rex do hides the debug level at normal verbosity.
-    rex.log("info", "[rex-disc-poc debug] " .. string.format(format, ...))
+local function quote_log_value(value)
+  return '"' .. value:gsub('[%z\1-\31\127\\"]', function(char)
+    if char == '"' or char == "\\" then return "\\" .. char end
+    return string.format("\\u%04x", char:byte())
+  end) .. '"'
+end
+
+local function log(level, message, fields)
+  if level == "debug" and not debug_enabled then return end
+  local timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time())
+  local line = string.format('time="%s" level=%s msg=%s', timestamp, level, quote_log_value(message))
+  if fields then
+    local attributes = {}
+    for key, value in pairs(fields) do
+      local text = tostring(value)
+      attributes[#attributes + 1] = key .. "=" .. (text:match("^[A-Za-z0-9_.:/+%-]+$") and text or quote_log_value(text))
+    end
+    table.sort(attributes)
+    line = line .. " " .. table.concat(attributes, " ")
   end
+  -- Keep logs separate from the OSC notifications on stdout.
+  io.stderr:write(line .. "\n")
+  io.stderr:flush()
 end
 
 local function discord_config()
   local token = setting("DISCORD_BOT_TOKEN")
   local channel_id = setting("DISCORD_CHANNEL_ID")
   if not token:match("^[A-Za-z0-9_.%-]+$") or not channel_id:match("^[0-9]+$") or #channel_id > 20 then
-    rex.log("warn", "Discord notifications disabled: check DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID in .env or the environment.")
+    log("warn", "Discord notifications disabled: check DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID in .env or the environment")
     return
   end
   return token, channel_id
@@ -255,20 +274,21 @@ local function summarize(ctx, metadata)
   for key, value in pairs(metadata) do
     if type(value) == "string" then metadata[key] = redact_discord_credentials(value) end
   end
-  debug_log("Capturing recent Rex pane text.")
+  log("debug", "Capturing recent Rex pane text")
   local capture = pane_capture(ctx)
   if capture then
-    debug_log("Rex capture ready (%d bytes).", #capture)
+    log("debug", "Rex capture ready", { bytes = #capture })
   else
-    debug_log("Rex capture unavailable or empty; using event metadata only.")
+    log("debug", "Rex capture unavailable or empty; using event metadata only")
   end
   local data = rex.json.encode({ event = metadata, capture = capture })
   local failure = "could not encode prompt context"
+  local exit_code
   if data then
-    debug_log("Running OpenCode summary.")
+    log("debug", "Running OpenCode summary", { agent = summary_agent })
     local result = rex.exec({
       "opencode", "run", "--standalone", "--format", "json",
-      "--agent", "rex-discord-summary", "--model", model, "--title", "Rex Discord status",
+      "--agent", summary_agent, "--model", model, "--title", "Rex Discord status",
     }, {
       -- Keep context off the command line and avoid @file-style prompt references.
       stdin = "Summarize this Rex report (JSON data):\n" .. data:gsub("@", "\\u0040"),
@@ -281,18 +301,19 @@ local function summarize(ctx, metadata)
     elseif result.timed_out then
       failure = "timed out"
     elseif not result.ok then
-      failure = type(result.code) == "number" and string.format("exit code %d", result.code) or "process failed"
+      failure = "process failed"
+      exit_code = type(result.code) == "number" and result.code or nil
     else
       local description = summary_description(result.stdout)
       if description then
-        debug_log("OpenCode summary accepted (%d bytes).", #description)
+        log("debug", "OpenCode summary accepted", { bytes = #description })
         return description
       end
       failure = "invalid summary output"
     end
   end
-  debug_log("OpenCode summary failed: %s.", failure)
-  rex.log("warn", "OpenCode summary unavailable; using the reported Rex status.")
+  log("debug", "OpenCode summary failed", { reason = failure, exit_code = exit_code })
+  log("warn", "OpenCode summary unavailable; using the reported Rex status")
 end
 
 local function discord_embed(app, ctx, ev, elapsed)
@@ -350,13 +371,16 @@ end
 
 local function notify_discord(app, ctx, ev, elapsed)
   if not token then
-    debug_log("Discord POST skipped: no valid Discord configuration.")
+    log("debug", "Discord POST skipped", { reason = "no valid Discord configuration" })
     return
+  end
+  if not model then
+    log("debug", "OpenCode skipped; using the reported Rex status", { reason = "disabled" })
   end
 
   local embed = rex.json.encode(discord_embed(app, ctx, ev, elapsed))
   if not embed then
-    rex.log("warn", "Discord notification failed: could not encode event metadata.")
+    log("warn", "Discord notification failed", { reason = "could not encode event metadata" })
     return
   end
   -- Rex encodes empty Lua tables as objects; Discord needs an empty array here.
@@ -364,7 +388,7 @@ local function notify_discord(app, ctx, ev, elapsed)
   local curl_data = payload:gsub('[\r\n\\"]', {
     ["\r"] = "\\r", ["\n"] = "\\n", ["\\"] = "\\\\", ['"'] = '\\"',
   })
-  debug_log("Sending Discord POST.")
+  log("debug", "Sending Discord POST")
   local result = rex.exec({
     "curl", "--disable", "--silent", "--output", "/dev/null",
     "--write-out", "%{http_code}", "--connect-timeout", "3", "--max-time", "5",
@@ -381,31 +405,36 @@ local function notify_discord(app, ctx, ev, elapsed)
   })
 
   if not result then
-    rex.log("warn", "Discord notification failed: could not start curl.")
+    log("warn", "Discord notification failed", { reason = "could not start curl" })
   elseif not result.ok then
-    local detail = result.timed_out and "timed out" or string.format("curl exited with code %d", result.code)
-    rex.log("warn", "Discord notification failed: " .. detail .. ".")
+    log("warn", "Discord notification failed", {
+      reason = result.timed_out and "timed out" or "curl exited unsuccessfully",
+      exit_code = not result.timed_out and type(result.code) == "number" and result.code or nil,
+    })
   elseif not result.stdout:match("^2%d%d$") then
     local code = result.stdout:match("^%d%d%d$")
-    rex.log("warn", "Discord notification failed: " .. (code and "HTTP " .. code or "missing HTTP status") .. ".")
+    log("warn", "Discord notification failed", code and { http_status = code } or { reason = "missing HTTP status" })
   else
-    debug_log("Discord POST succeeded: HTTP %s.", result.stdout)
+    log("debug", "Discord POST succeeded", { http_status = result.stdout })
   end
 end
 
 rex.on(event_name, function(ctx, ev)
   local record = ev.record
   if type(record) ~= "table" then
-    debug_log("Rex event ignored: missing status record.")
+    log("debug", "Rex event ignored", { reason = "missing status record" })
     return
   end
   local elapsed = observe_status(ctx, ev)
   if not statuses[record.state] then
-    debug_log(record.state == "working" and "Rex status observed: working (no notification)."
-      or "Rex event ignored: not a reportable status.")
+    if record.state == "working" then
+      log("debug", "Rex status observed (no notification)", { state = "working" })
+    else
+      log("debug", "Rex event ignored", { reason = "not a reportable status" })
+    end
     return
   end
-  debug_log("Rex status received: %s.", record.state)
+  log("debug", "Rex status received", { event = event_name, state = record.state })
 
   local app = record.app
   if type(app) ~= "string" or #app > 32 or not app:match("^[A-Za-z0-9_.+%-]+$") then
@@ -426,5 +455,8 @@ rex.on("terminal.program_status_removed", function(ctx, ev)
   end
 end)
 
-debug_log("Listening for %s (Discord %s; OpenCode %s).", event_name,
-  token and "enabled" or "disabled", model and "enabled" or "disabled")
+log("debug", "Rex listener started", {
+  discord = token and "enabled" or "disabled",
+  event = event_name,
+  opencode = model and "enabled" or "disabled",
+})

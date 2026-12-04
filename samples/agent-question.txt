@@ -1,0 +1,8 @@
+Mock agent session (synthetic output)
+
+The report export is ready except for one decision about which reports to include.
+- Active reports only: a smaller export for the current review.
+- Active and archived reports: a complete history in one file.
+
+Question for the user: Should the export include archived reports, or only active reports?
+Status: Waiting for an answer in Rex.

@@ -13,7 +13,7 @@ local dotenv = {
 local env = { HOME = "/home/example" }
 local reported_pwd = "file://fixture.invalid/home/example/work/CI%20build%20%5Bdemo%5D"
 local requests, notifications, warnings = {}, {}, {}
-local debug_logs = {}
+local debug_logs, pending_log = {}, nil
 local captures, runs, capture_replies, decoded = {}, {}, {}, {}
 local opencode_reply, encoded_context, captured_context
 local handlers = {}
@@ -39,6 +39,20 @@ io.open = function(path, mode)
 end
 io.write = function(text) notifications[#notifications + 1] = text end
 io.flush = function() end
+io.stderr = {
+  write = function(_, line)
+    assert(not pending_log and line:match("^[^\r\n]+\n$"), "write one log line at a time")
+    pending_log = line
+  end,
+  flush = function()
+    local line = assert(pending_log)
+    local level = line:match('^time="[%dTZ:%-]+" level=(%l+) msg="')
+    assert(level == "debug" or level == "warn", "write structured debug and warning lines to stderr")
+    local logs = level == "debug" and debug_logs or warnings
+    logs[#logs + 1] = line
+    pending_log = nil
+  end,
+}
 rex = {
   on = function(event, callback)
     handlers[event] = callback
@@ -84,20 +98,12 @@ rex = {
   },
   exec = function(argv, opts)
     if argv[1] == "opencode" then
-      runs[#runs + 1] = { argv = argv, opts = opts }
+      runs[#runs + 1] = { argv = argv, opts = opts, last_log = debug_logs[#debug_logs] }
       return opencode_reply, "private OpenCode diagnostic"
     end
     assert(argv[1] == "curl")
-    requests[#requests + 1] = { argv = argv, opts = opts, embed = captured_embed }
+    requests[#requests + 1] = { argv = argv, opts = opts, embed = captured_embed, last_log = debug_logs[#debug_logs] }
     return reply, "private diagnostic"
-  end,
-  log = function(level, message)
-    if level == "info" then
-      debug_logs[#debug_logs + 1] = message
-      return
-    end
-    assert(level == "warn")
-    warnings[#warnings + 1] = message
   end,
 }
 
@@ -122,6 +128,9 @@ local function field(embed, name)
 end
 
 dofile("listener.lua")
+local startup_log = 'time="1970-01-01T00:16:40Z" level=debug msg="Rex listener started"'
+  .. " discord=enabled event=terminal.program_status_changed opencode=disabled\n"
+assert(debug_logs[1] == startup_log, "flush a timestamped startup line without a debug flag")
 handlers[event_name](ctx, {})
 for _, state in ipairs({ "idle", "working", "clear", "unknown" }) do
   emit(state, "fixture-app")
@@ -195,7 +204,7 @@ assert(#warnings == 0, "successful POSTs do not warn")
 
 reply = { ok = true, stdout = "429" }
 emit("done", "fixture-app")
-assert(#requests == 4 and #notifications == 4 and warnings[1]:find("HTTP 429", 1, true))
+assert(#requests == 4 and #notifications == 4 and warnings[1]:find('msg="Discord notification failed" http_status=429', 1, true))
 reply = nil
 emit("error", "fixture-app")
 assert(#requests == 5 and #notifications == 5 and #warnings == 2)
@@ -351,12 +360,14 @@ assert_fallback({ ok = true, stdout = model_stdout('{"description":"' .. too_lon
 env.REX_DISCORD_OPENCODE = "0"
 dofile("listener.lua")
 local capture_count, run_count = #captures, #runs
+local debug_start = #debug_logs
 emit("done", "fixture-app", "Done without a model")
 assert(#captures == capture_count and #runs == run_count, "environment settings override .env")
 assert(requests[#requests].embed.description == "```\nDone without a model\n```")
+assert(table.concat(debug_logs, "", debug_start + 1):find('msg="OpenCode skipped; using the reported Rex status" reason=disabled', 1, true),
+  "explain why there was no agent call")
 
-assert(#debug_logs == 0, "debug logs are off by default, even with OpenCode enabled")
-dotenv[#dotenv + 1] = "REX_DISCORD_DEBUG=1"
+debug_start = #debug_logs
 env.REX_DISCORD_OPENCODE = "1"
 capture_replies.format = { content = "private-capture " .. env.DISCORD_BOT_TOKEN .. " " .. channel }
 opencode_reply = { ok = true, stdout = good_output }
@@ -372,42 +383,47 @@ local function expect_debug(fragment, after)
   error("missing debug line: " .. fragment)
 end
 
-local last_log = 0
+local last_log = debug_start
 for _, fragment in ipairs({
-  "Listening for terminal.program_status_changed (Discord enabled; OpenCode enabled)",
-  "Rex event ignored: missing status record",
-  "Rex status observed: working",
-  "Rex status received: done",
-  "Capturing recent Rex pane text",
-  "Rex capture ready (",
-  "Running OpenCode summary",
-  "OpenCode summary accepted (",
-  "Sending Discord POST",
-  "Discord POST succeeded: HTTP 200",
+  'msg="Rex listener started" discord=enabled event=terminal.program_status_changed opencode=enabled',
+  'msg="Rex event ignored" reason="missing status record"',
+  'msg="Rex status observed (no notification)" state=working',
+  'msg="Rex status received" event=terminal.program_status_changed state=done',
+  'msg="Capturing recent Rex pane text"',
+  'msg="Rex capture ready" bytes=' .. #captured_context.capture,
+  'msg="Running OpenCode summary" agent=rex-discord-summary',
+  'msg="OpenCode summary accepted" bytes=' .. #description,
+  'msg="Sending Discord POST"',
+  'msg="Discord POST succeeded" http_status=200',
 }) do
   last_log = expect_debug(fragment, last_log)
 end
+assert(runs[#runs].last_log:find("Running OpenCode summary", 1, true), "flush the agent log before starting OpenCode")
+assert(requests[#requests].last_log:find("Sending Discord POST", 1, true), "flush the sending log before starting curl")
 
 capture_replies.format = nil
 opencode_reply = { ok = false, timed_out = true }
 reply = { ok = true, stdout = "429" }
 emit("error", "fixture-app", "private-status")
 last_log = expect_debug("Rex capture unavailable or empty", last_log)
-last_log = expect_debug("OpenCode summary failed: timed out", last_log)
+last_log = expect_debug('msg="OpenCode summary failed" reason="timed out"', last_log)
 expect_debug("Sending Discord POST", last_log)
-assert(warnings[#warnings]:find("HTTP 429", 1, true), "HTTP failures still warn")
-local trace = table.concat(debug_logs, "\n")
+assert(warnings[#warnings]:find("http_status=429", 1, true), "HTTP failures still warn")
+local trace = table.concat(debug_logs) .. table.concat(warnings)
 for _, sensitive in ipairs({
   token, env.DISCORD_BOT_TOKEN, channel, ctx.session_id, ctx.block_id,
   "private-capture", "private-status", "private-title", description, "private OpenCode diagnostic",
 }) do
-  assert(not trace:find(sensitive, 1, true), "debug logs must not disclose event or request content")
+  assert(not trace:find(sensitive, 1, true), "logs must not disclose event or request content")
 end
 
+dotenv[#dotenv + 1] = "REX_DISCORD_DEBUG=1"
 env.REX_DISCORD_DEBUG = "0"
 last_log = #debug_logs
+local warning_count = #warnings
 dofile("listener.lua")
 emit("done", "fixture-app")
-assert(#debug_logs == last_log, "the environment can turn off debug logs configured in .env")
+assert(#debug_logs == last_log and not pending_log, "the environment can turn off debug logs configured in .env")
+assert(#warnings > warning_count, "turning off debug logs does not suppress warnings")
 
 print("listener tests passed")

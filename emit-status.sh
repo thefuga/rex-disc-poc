@@ -5,8 +5,9 @@ export LC_ALL=C
 
 usage() {
   printf '%s\n' \
-    'Usage: ./emit-status.sh --state=STATE [--app=NAME] [--title=TEXT] [--msg=TEXT]' \
+    'Usage: ./emit-status.sh --state=STATE [--app=NAME] [--title=TEXT] [--msg=TEXT] [< SAMPLE.txt]' \
     'States: idle, working, done, blocked, error, clear' \
+    'Redirect a plain-text sample to print it before the status report.' \
     'Run in a Rex pane without redirecting stdout.'
 }
 
@@ -57,6 +58,11 @@ fi
 if [ -n "$msg" ]; then
   encoded=$(encode_text msg "$msg" 2048)
   report="$report:msg=$encoded"
+fi
+
+# Print redirected input as pane context, stripping ASCII controls except tabs and newlines.
+if [ ! -t 0 ]; then
+  tr -d '\000-\010\013-\037\177'
 fi
 
 printf '\033]7501;%s\007' "$report"
