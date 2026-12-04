@@ -6,6 +6,10 @@ must [report their status to Rex](https://www.superlogical.com/rex/docs/build/pr
 ordinary shell exits don't trigger the listener. The flow is one-way: Rex
 doesn't need a public endpoint, and Discord can't send commands back.
 
+Example Discord notification with demo data:
+
+![Discord embed showing that all 48 demo integration tests passed](samples/discord-embed.png)
+
 Three components are wired together in [`listener.lua`](listener.lua):
 
 - **Rex listener:** Subscribes to `terminal.program_status_changed`. For each
