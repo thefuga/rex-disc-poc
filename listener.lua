@@ -11,6 +11,20 @@ local statuses = {
 local waiting_for = { permission = "Approval", question = "An answer", auth = "Authentication" }
 local terminal = "com.superlogical.terminal"
 local summary_agent = "rex-discord-summary"
+local max_capture_bytes = 3072
+
+local setting_keys = {
+  DISCORD_BOT_TOKEN = true,
+  DISCORD_CHANNEL_ID = true,
+  REX_DISCORD_DEBUG = true,
+  REX_DISCORD_OPENCODE_SUMMARIES = true,
+  REX_DISCORD_OPENCODE_MODEL = true,
+  REX_DISCORD_OPENCODE_PROVIDER = true,
+  REX_DISCORD_OPENCODE_MODEL_ID = true,
+  REX_DISCORD_OPENCODE_VARIANT = true,
+  REX_DISCORD_OPENCODE_TIMEOUT_SECONDS = true,
+  REX_DISCORD_OPENCODE_CAPTURE_BYTES = true,
+}
 
 local function load_settings()
   local config = {}
@@ -18,8 +32,7 @@ local function load_settings()
   if file then
     for line in file:lines() do
       local key, value = line:match("^%s*([A-Z_]+)%s*=%s*(.-)%s*$")
-      if key == "DISCORD_BOT_TOKEN" or key == "DISCORD_CHANNEL_ID"
-        or key == "REX_DISCORD_OPENCODE" or key == "REX_DISCORD_OPENCODE_MODEL" or key == "REX_DISCORD_DEBUG" then
+      if setting_keys[key] then
         local quote = value:sub(1, 1)
         if (quote == '"' or quote == "'") and value:sub(-1) == quote then
           value = value:sub(2, -2)
@@ -30,10 +43,11 @@ local function load_settings()
     file:close()
   end
 
-  return function(key)
+  return function(key, default)
     local value = os.getenv(key)
+    if not value or value == "" then value = config[key] end
     if value and value ~= "" then return value end
-    return config[key] or ""
+    return default or ""
   end
 end
 
@@ -65,22 +79,55 @@ local function log(level, message, fields)
   io.stderr:flush()
 end
 
-local function discord_config()
-  local token = setting("DISCORD_BOT_TOKEN")
-  local channel_id = setting("DISCORD_CHANNEL_ID")
-  if not token:match("^[A-Za-z0-9_.%-]+$") or not channel_id:match("^[0-9]+$") or #channel_id > 20 then
-    log("warn", "Discord notifications disabled: check DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID in .env or the environment")
-    return
-  end
-  return token, channel_id
+local token = setting("DISCORD_BOT_TOKEN")
+local channel_id = setting("DISCORD_CHANNEL_ID")
+if not token:match("^[A-Za-z0-9_.%-]+$") or not channel_id:match("^[0-9]+$") or #channel_id > 20 then
+  log("error", "Missing or invalid Discord configuration: set DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID in .env or the environment")
+  rex.stop(1)
+  return
 end
 
-local token, channel_id = discord_config()
-local model
-if token and setting("REX_DISCORD_OPENCODE") == "1" then
-  local configured = setting("REX_DISCORD_OPENCODE_MODEL")
-  model = configured ~= "" and configured or "openai/gpt-6-luna#none"
+local function model_selector()
+  local full = setting("REX_DISCORD_OPENCODE_MODEL")
+  if full ~= "" then
+    if full:sub(1, 1) ~= "-" and (full:match("^[^/#%s%c]+/[^#%s%c]+$")
+      or full:match("^[^/#%s%c]+/[^#%s%c]+#[^#%s%c]+$")) then return full end
+    return nil, "REX_DISCORD_OPENCODE_MODEL"
+  end
+
+  local provider = setting("REX_DISCORD_OPENCODE_PROVIDER", "openai")
+  local model_id = setting("REX_DISCORD_OPENCODE_MODEL_ID", "gpt-6-luna")
+  local variant = setting("REX_DISCORD_OPENCODE_VARIANT")
+  if provider:sub(1, 1) == "-" or provider:find("[/#%s%c]") then return nil, "REX_DISCORD_OPENCODE_PROVIDER" end
+  if model_id:find("[#%s%c]") then return nil, "REX_DISCORD_OPENCODE_MODEL_ID" end
+  if variant:find("[#%s%c]") then return nil, "REX_DISCORD_OPENCODE_VARIANT" end
+  if variant == "" and provider == "openai" and model_id == "gpt-6-luna" then variant = "none" end
+  return provider .. "/" .. model_id .. (variant ~= "" and "#" .. variant or "")
 end
+
+local function integer_setting(key, default, minimum, maximum)
+  local raw = setting(key, tostring(default))
+  local value = raw:match("^%d+$") and tonumber(raw)
+  if value and value >= minimum and value <= maximum then return value end
+  log("warn", "Invalid OpenCode setting; using the reported Rex status", {
+    setting = key, minimum = minimum, maximum = maximum,
+  })
+end
+
+local function load_opencode_settings()
+  if setting("REX_DISCORD_OPENCODE_SUMMARIES") ~= "1" then return end
+
+  local model, invalid_setting = model_selector()
+  if not model then
+    log("warn", "Invalid OpenCode model selector; using the reported Rex status", { setting = invalid_setting })
+    return
+  end
+  local timeout = integer_setting("REX_DISCORD_OPENCODE_TIMEOUT_SECONDS", 15, 1, 120)
+  local capture_bytes = integer_setting("REX_DISCORD_OPENCODE_CAPTURE_BYTES", max_capture_bytes, 0, max_capture_bytes)
+  if timeout and capture_bytes ~= nil then return { model = model, timeout = timeout, capture_bytes = capture_bytes } end
+end
+
+local opencode = load_opencode_settings()
 
 local function clean_text(text, multiline)
   if type(text) ~= "string" then return end
@@ -179,7 +226,7 @@ local function find_start(ctx, id)
 end
 
 local function observe_status(ctx, ev)
-  if not token or not ctx.session_id or not ctx.block_id or type(ev.id) ~= "string" then return end
+  if not ctx.session_id or not ctx.block_id or type(ev.id) ~= "string" then return end
   local state = ev.record.state
   local index = find_start(ctx, ev.id)
   if state == "working" then
@@ -210,8 +257,7 @@ local function redact_discord_credentials(text)
   return (text:gsub(token_pattern, "(redacted)"):gsub(channel_id, "(redacted)"))
 end
 
-local capture_limit = 3072
-local function pane_capture(ctx)
+local function pane_capture(ctx, capture_limit)
   if not ctx.session_id or not ctx.block_id then return end
 
   -- Use the same Rex server and event pane, never the listener's focused pane.
@@ -274,12 +320,17 @@ local function summarize(ctx, metadata)
   for key, value in pairs(metadata) do
     if type(value) == "string" then metadata[key] = redact_discord_credentials(value) end
   end
-  log("debug", "Capturing recent Rex pane text")
-  local capture = pane_capture(ctx)
-  if capture then
-    log("debug", "Rex capture ready", { bytes = #capture })
+  local capture
+  if opencode.capture_bytes > 0 then
+    log("debug", "Capturing recent Rex pane text")
+    capture = pane_capture(ctx, opencode.capture_bytes)
+    if capture then
+      log("debug", "Rex capture ready", { bytes = #capture })
+    else
+      log("debug", "Rex capture unavailable or empty; using event metadata only")
+    end
   else
-    log("debug", "Rex capture unavailable or empty; using event metadata only")
+    log("debug", "Rex capture disabled; using event metadata only")
   end
   local data = rex.json.encode({ event = metadata, capture = capture })
   local failure = "could not encode prompt context"
@@ -288,13 +339,13 @@ local function summarize(ctx, metadata)
     log("debug", "Running OpenCode summary", { agent = summary_agent })
     local result = rex.exec({
       "opencode", "run", "--standalone", "--format", "json",
-      "--agent", summary_agent, "--model", model, "--title", "Rex Discord status",
+      "--agent", summary_agent, "--model", opencode.model, "--title", "Rex Discord status",
     }, {
       -- Keep context off the command line and avoid @file-style prompt references.
       stdin = "Summarize this Rex report (JSON data):\n" .. data:gsub("@", "\\u0040"),
       env = { DISCORD_BOT_TOKEN = false, DISCORD_CHANNEL_ID = false },
       stderr = false,
-      timeout = 15,
+      timeout = opencode.timeout,
     })
     if not result then
       failure = "could not start OpenCode"
@@ -363,18 +414,14 @@ local function discord_embed(app, ctx, ev, elapsed)
   return {
     title = status.label .. " · " .. (title or app),
     color = status.color,
-    description = (model and summarize(ctx, metadata)) or format_status_message(record.msg),
+    description = (opencode and summarize(ctx, metadata)) or format_status_message(record.msg),
     fields = fields,
     footer = { text = "Rex · " .. app },
   }
 end
 
 local function notify_discord(app, ctx, ev, elapsed)
-  if not token then
-    log("debug", "Discord POST skipped", { reason = "no valid Discord configuration" })
-    return
-  end
-  if not model then
+  if not opencode then
     log("debug", "OpenCode skipped; using the reported Rex status", { reason = "disabled" })
   end
 
@@ -456,7 +503,7 @@ rex.on("terminal.program_status_removed", function(ctx, ev)
 end)
 
 log("debug", "Rex listener started", {
-  discord = token and "enabled" or "disabled",
+  discord = "enabled",
   event = event_name,
-  opencode = model and "enabled" or "disabled",
+  opencode = opencode and "enabled" or "disabled",
 })

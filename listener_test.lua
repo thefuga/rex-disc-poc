@@ -12,11 +12,13 @@ local dotenv = {
 }
 local env = { HOME = "/home/example" }
 local reported_pwd = "file://fixture.invalid/home/example/work/CI%20build%20%5Bdemo%5D"
-local requests, notifications, warnings = {}, {}, {}
+local requests, notifications, warnings, errors = {}, {}, {}, {}
 local debug_logs, pending_log = {}, nil
+local logs_by_level = { debug = debug_logs, warn = warnings, error = errors }
 local captures, runs, capture_replies, decoded = {}, {}, {}, {}
 local opencode_reply, encoded_context, captured_context
 local handlers = {}
+local startup_exit_code
 local reply = { ok = true, stdout = "200" }
 local encoded_embed = [[{"title":"A \"quote\" and a \\ backslash","description":"A line\n"}]]
 local captured_embed
@@ -47,8 +49,7 @@ io.stderr = {
   flush = function()
     local line = assert(pending_log)
     local level = line:match('^time="[%dTZ:%-]+" level=(%l+) msg="')
-    assert(level == "debug" or level == "warn", "write structured debug and warning lines to stderr")
-    local logs = level == "debug" and debug_logs or warnings
+    local logs = assert(logs_by_level[level], "write structured logs to stderr")
     logs[#logs + 1] = line
     pending_log = nil
   end,
@@ -56,6 +57,9 @@ io.stderr = {
 rex = {
   on = function(event, callback)
     handlers[event] = callback
+  end,
+  stop = function(code)
+    startup_exit_code = code
   end,
   session = {
     view = function(args)
@@ -210,21 +214,29 @@ emit("error", "fixture-app")
 assert(#requests == 5 and #notifications == 5 and #warnings == 2)
 assert(not warnings[2]:find("private diagnostic", 1, true))
 
+local function assert_config_rejected()
+  handlers, startup_exit_code = {}, nil
+  local error_count = #errors
+  dofile("listener.lua")
+  assert(startup_exit_code == 1, "missing or malformed Discord settings must stop the listener")
+  assert(next(handlers) == nil, "do not subscribe to Rex events without valid Discord settings")
+  assert(#errors == error_count + 1 and errors[#errors]:find("Missing or invalid Discord configuration", 1, true))
+  assert(#requests == 5 and #notifications == 5 and #captures == 0 and #runs == 0,
+    "invalid configuration must not post or start local-only notifications")
+end
+
 dotenv = nil
-dofile("listener.lua")
-emit("done", "fixture-app")
-assert(#requests == 5 and #notifications == 6 and #warnings == 3, "missing settings leave local notifications enabled")
-
+assert_config_rejected()
 env.DISCORD_BOT_TOKEN, env.DISCORD_CHANNEL_ID = "env-token", "123/subpath"
-dofile("listener.lua")
-emit("done", "fixture-app")
-assert(#requests == 5 and #notifications == 7 and #warnings == 4, "reject a non-numeric channel ID")
+assert_config_rejected()
+env.DISCORD_BOT_TOKEN, env.DISCORD_CHANNEL_ID = 'malformed"token', channel
+assert_config_rejected()
 
-env.DISCORD_CHANNEL_ID = channel
+env.DISCORD_BOT_TOKEN = "env-token"
 reply = { ok = true, stdout = "200" }
 dofile("listener.lua")
 emit("done", "fixture-app")
-assert(#requests == 6 and #warnings == 4, "accept settings from the environment")
+assert(#requests == 6 and #warnings == 2, "accept settings from the environment")
 assert(requests[6].opts.stdin:find('header = "Authorization: Bot env-token"\n', 1, true) == 1)
 
 handlers[event_name]({ block_id = ctx.block_id }, {
@@ -265,7 +277,7 @@ emit("done", "fixture-app")
 assert(not field(requests[15].embed, "Working directory"), "omit the field when the pane has not reported a path")
 
 assert(#captures == 0 and #runs == 0, "capture and OpenCode are opt-in")
-dotenv = { "REX_DISCORD_OPENCODE=1" }
+dotenv = { "REX_DISCORD_OPENCODE_SUMMARIES=1" }
 reported_pwd = env.HOME
 dofile("listener.lua")
 
@@ -323,9 +335,42 @@ for _, arg in ipairs(argv) do assert(not arg:find("fixture.txt", 1, true), "keep
 local embed = requests[16].embed
 assert(embed.description == description and embed.title == "Blocked · Synthetic task")
 assert(field(embed, "Elapsed") == "5s" and field(embed, "Waiting for") == "An answer")
-assert(#warnings == 4, "successful summaries do not warn")
+assert(#warnings == 2, "successful summaries do not warn")
+
+local default_dotenv = dotenv
+dotenv = {
+  "REX_DISCORD_OPENCODE_SUMMARIES=1",
+  "REX_DISCORD_OPENCODE_PROVIDER='fixture-provider'",
+  "REX_DISCORD_OPENCODE_MODEL_ID=file-model",
+  "REX_DISCORD_OPENCODE_VARIANT=tuned",
+  "REX_DISCORD_OPENCODE_TIMEOUT_SECONDS=20",
+  "REX_DISCORD_OPENCODE_CAPTURE_BYTES=0",
+}
+env.REX_DISCORD_OPENCODE_MODEL_ID = "namespace/small"
+env.REX_DISCORD_OPENCODE_TIMEOUT_SECONDS = "45"
+dofile("listener.lua")
+local captures_before = #captures
+emit("done", "fixture-app")
+local configured_run = runs[#runs]
+assert(arg_value(configured_run.argv, "--model") == "fixture-provider/namespace/small#tuned",
+  "compose provider, model ID, and variant, preferring environment values to .env")
+assert(configured_run.opts.timeout == 45, "pass the configured timeout to Rex")
+assert(#captures == captures_before and captured_context.capture == nil, "zero bytes disables pane capture, not summaries")
+assert(requests[#requests].embed.description == description)
 
 env.REX_DISCORD_OPENCODE_MODEL = "fixture/small#fast"
+env.REX_DISCORD_OPENCODE_CAPTURE_BYTES = "16"
+dofile("listener.lua")
+capture_replies.blob_read = { eof = true, data = string.rep("x", 21) .. "tail" }
+emit("done", "fixture-app")
+assert(arg_value(runs[#runs].argv, "--model") == "fixture/small#fast", "the full selector overrides split settings")
+assert(captures[#captures - 1].args.args.max_bytes == 16 and captures[#captures].args.args.offset == 10000 - 16)
+assert(captured_context.capture == string.rep("x", 12) .. "tail", "use the configured capture budget")
+
+dotenv = default_dotenv
+env.REX_DISCORD_OPENCODE_MODEL_ID = nil
+env.REX_DISCORD_OPENCODE_TIMEOUT_SECONDS = nil
+env.REX_DISCORD_OPENCODE_CAPTURE_BYTES = nil
 dofile("listener.lua")
 capture_replies.blob_read = { eof = true, data = "🎉" .. string.rep("x", 3070) }
 emit("done", "fixture-app")
@@ -357,7 +402,25 @@ assert_fallback({ ok = true, stdout = model_stdout([[{"description":"<@123>"}]],
 local too_long = string.rep("x", 769)
 assert_fallback({ ok = true, stdout = model_stdout('{"description":"' .. too_long .. '"}', { description = too_long }) })
 
-env.REX_DISCORD_OPENCODE = "0"
+for _, invalid in ipairs({
+  { "REX_DISCORD_OPENCODE_MODEL", "--not-a-selector" },
+  { "REX_DISCORD_OPENCODE_TIMEOUT_SECONDS", "0" },
+  { "REX_DISCORD_OPENCODE_CAPTURE_BYTES", "3073" },
+}) do
+  local key, value = invalid[1], invalid[2]
+  local previous = env[key]
+  local before_capture, before_run, before_warn, before_post = #captures, #runs, #warnings, #requests
+  env[key] = value
+  dofile("listener.lua")
+  emit("done", "fixture-app", "Fixture status")
+  assert(#captures == before_capture and #runs == before_run, "invalid configuration must not send context to OpenCode")
+  assert(#warnings == before_warn + 1 and warnings[#warnings]:find(key, 1, true), "identify the invalid setting")
+  assert(#requests == before_post + 1 and requests[#requests].embed.description == "```\nFixture status\n```",
+    "invalid OpenCode settings must not prevent Discord delivery")
+  env[key] = previous
+end
+
+env.REX_DISCORD_OPENCODE_SUMMARIES = "0"
 dofile("listener.lua")
 local capture_count, run_count = #captures, #runs
 local debug_start = #debug_logs
@@ -368,7 +431,7 @@ assert(table.concat(debug_logs, "", debug_start + 1):find('msg="OpenCode skipped
   "explain why there was no agent call")
 
 debug_start = #debug_logs
-env.REX_DISCORD_OPENCODE = "1"
+env.REX_DISCORD_OPENCODE_SUMMARIES = "1"
 capture_replies.format = { content = "private-capture " .. env.DISCORD_BOT_TOKEN .. " " .. channel }
 opencode_reply = { ok = true, stdout = good_output }
 dofile("listener.lua")
@@ -409,9 +472,10 @@ last_log = expect_debug("Rex capture unavailable or empty", last_log)
 last_log = expect_debug('msg="OpenCode summary failed" reason="timed out"', last_log)
 expect_debug("Sending Discord POST", last_log)
 assert(warnings[#warnings]:find("http_status=429", 1, true), "HTTP failures still warn")
-local trace = table.concat(debug_logs) .. table.concat(warnings)
+local trace = table.concat(debug_logs) .. table.concat(warnings) .. table.concat(errors)
 for _, sensitive in ipairs({
   token, env.DISCORD_BOT_TOKEN, channel, ctx.session_id, ctx.block_id,
+  'malformed"token', "123/subpath",
   "private-capture", "private-status", "private-title", description, "private OpenCode diagnostic",
 }) do
   assert(not trace:find(sensitive, 1, true), "logs must not disclose event or request content")
