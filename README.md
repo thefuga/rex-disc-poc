@@ -1,8 +1,47 @@
 # Rex to Discord proof of concept
 
 This proof of concept relays Rex [program status events](https://www.superlogical.com/rex/docs/reference/events#terminal-events)
-(`done`, `error`, `blocked`) to one Discord text channel. It's one-way: Rex
+(`done`, `error`, `blocked`) to one Discord text channel. Programs or wrappers
+must [report their status to Rex](https://www.superlogical.com/rex/docs/build/program-status);
+ordinary shell exits don't trigger the listener. The flow is one-way: Rex
 doesn't need a public endpoint, and Discord can't send commands back.
+
+Three components are wired together in [`listener.lua`](listener.lua):
+
+- **Rex listener:** Subscribes to `terminal.program_status_changed`. For each
+  matching report, it requests a local desktop notification and passes the
+  report to the Discord bridge.
+- **Discord bridge:** Builds an embed from the report and posts it to the
+  configured channel as the bot via Discord's HTTP API. Failed posts are logged,
+  not retried.
+- **OpenCode bridge (optional):** Calls `opencode run` with event metadata and
+  optional recent text from the reporting pane. A valid summary replaces only
+  the embed description; otherwise the embed uses the original status.
+
+```mermaid
+sequenceDiagram
+    participant P as Program
+    participant R as Rex
+    participant L as listener.lua
+    participant O as OpenCode CLI
+    participant D as Discord API
+
+    P->>R: Report status (OSC 7501)
+    R->>L: terminal.program_status_changed
+    Note over L: Continue only for done, error, or blocked
+    L->>R: Request local notification (OSC 777)
+    opt OpenCode summaries enabled
+        opt Pane capture enabled
+            L->>R: Read recent text from the reporting pane
+            R-->>L: Pane text if available
+        end
+        L->>O: Summarize event metadata and any pane text
+        O-->>L: Summary output if available
+    end
+    L->>L: Use a valid summary or the original status
+    L->>D: POST embed as the bot
+    D-->>L: HTTP response if available
+```
 
 ## 1. Set up the Discord bot
 
@@ -50,11 +89,13 @@ server. Press `Ctrl+C` to stop.
 
 The [summary agent](.opencode/agents/rex-discord-summary.md) uses event metadata
 and recent pane text, with tools disabled. Only the embed description changes;
-if the summary fails, the original status is posted.
+if the summary fails, the embed uses the original status.
 
 **Only enable this for trusted panes.** Captured text can contain secrets and
 may be stored locally by OpenCode or sent to your model provider. Only use
 `--all` if every session on that server is safe to summarize.
+Even without OpenCode, Discord embeds can include the working directory,
+session and tab labels, and internal IDs.
 
 ## 4. Run the test script
 
