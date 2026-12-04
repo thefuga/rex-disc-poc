@@ -9,14 +9,16 @@ local statuses = {
   blocked = { label = "Blocked", color = 0xF0B232 },
 }
 local waiting_for = { permission = "Approval", question = "An answer", auth = "Authentication" }
+local terminal = "com.superlogical.terminal"
 
-local function discord_config()
+local function load_settings()
   local config = {}
   local file = io.open(".env", "r")
   if file then
     for line in file:lines() do
       local key, value = line:match("^%s*([A-Z_]+)%s*=%s*(.-)%s*$")
-      if key == "DISCORD_BOT_TOKEN" or key == "DISCORD_CHANNEL_ID" then
+      if key == "DISCORD_BOT_TOKEN" or key == "DISCORD_CHANNEL_ID"
+        or key == "REX_DISCORD_OPENCODE" or key == "REX_DISCORD_OPENCODE_MODEL" or key == "REX_DISCORD_DEBUG" then
         local quote = value:sub(1, 1)
         if (quote == '"' or quote == "'") and value:sub(-1) == quote then
           value = value:sub(2, -2)
@@ -27,12 +29,24 @@ local function discord_config()
     file:close()
   end
 
-  local function setting(key)
+  return function(key)
     local value = os.getenv(key)
     if value and value ~= "" then return value end
     return config[key] or ""
   end
+end
 
+local setting = load_settings()
+local debug_enabled = setting("REX_DISCORD_DEBUG") == "1"
+
+local function debug_log(format, ...)
+  if debug_enabled then
+    -- rex do hides the debug level at normal verbosity.
+    rex.log("info", "[rex-disc-poc debug] " .. string.format(format, ...))
+  end
+end
+
+local function discord_config()
   local token = setting("DISCORD_BOT_TOKEN")
   local channel_id = setting("DISCORD_CHANNEL_ID")
   if not token:match("^[A-Za-z0-9_.%-]+$") or not channel_id:match("^[0-9]+$") or #channel_id > 20 then
@@ -43,15 +57,26 @@ local function discord_config()
 end
 
 local token, channel_id = discord_config()
+local model
+if token and setting("REX_DISCORD_OPENCODE") == "1" then
+  local configured = setting("REX_DISCORD_OPENCODE_MODEL")
+  model = configured ~= "" and configured or "openai/gpt-6-luna#none"
+end
 
-local function clean_line(text, limit)
+local function clean_text(text, multiline)
   if type(text) ~= "string" then return end
 
-  -- Keep user-supplied text on one line, without controls or bidi overrides.
-  text = text:gsub("%c", " "):gsub("\194[\128-\159]", " ")
+  -- Drop controls and bidi overrides, preserving line breaks only where needed.
+  local controls = multiline and "[%z\1-\9\11-\31\127]" or "%c"
+  text = text:gsub(controls, " "):gsub("\194[\128-\159]", " ")
   text = text:gsub("\226\128[\142\143\170-\174]", ""):gsub("\226\129[\166-\169]", "")
   text = text:match("^%s*(.-)%s*$")
-  if text == "" then return end
+  if text ~= "" then return text end
+end
+
+local function clean_line(text, limit)
+  text = clean_text(text)
+  if not text then return end
 
   if #text > limit then
     local cutoff = limit - 3 -- Leave room for the ellipsis, backing up to a UTF-8 boundary.
@@ -96,7 +121,7 @@ end
 
 local function working_directory(ctx)
   if not ctx.session_id or not ctx.block_id then return end
-  local result = rex.block.call("com.superlogical.terminal", "pwd", {
+  local result = rex.block.call(terminal, "pwd", {
     session_id = ctx.session_id,
     block_id = ctx.block_id,
   })
@@ -160,9 +185,120 @@ local function format_elapsed(seconds)
   return string.format("%ds", remainder)
 end
 
+local function redact_discord_credentials(text)
+  if not text then return end
+  local token_pattern = token:gsub("(%W)", "%%%1")
+  return (text:gsub(token_pattern, "(redacted)"):gsub(channel_id, "(redacted)"))
+end
+
+local capture_limit = 3072
+local function pane_capture(ctx)
+  if not ctx.session_id or not ctx.block_id then return end
+
+  -- Use the same Rex server and event pane, never the listener's focused pane.
+  local snapshot = rex.block.call(terminal, "format", {
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+    args = { format = "text", trim = true, unwrap = true, max_bytes = capture_limit },
+  })
+  if not snapshot then return end
+  local text = snapshot.content
+  if snapshot.id then
+    if snapshot.id == 0 or type(snapshot.total) ~= "number" then return end
+    -- A partial format reply contains the oldest output. Fetch the tail of
+    -- that same snapshot instead of reading every page of scrollback.
+    local tail = rex.block.call(terminal, "blob_read", {
+      session_id = ctx.session_id,
+      block_id = ctx.block_id,
+      args = { id = snapshot.id, offset = math.max(0, snapshot.total - capture_limit), max_bytes = capture_limit * 6 },
+    })
+    if not tail or not tail.eof then return end
+    text = tail.data
+  end
+
+  text = redact_discord_credentials(clean_text(text, true))
+  if not text then return end
+  local start = math.max(1, #text - capture_limit + 1)
+  while text:sub(start, start):match("[\128-\191]") do start = start + 1 end
+  return clean_text(text:sub(start), true)
+end
+
+local function summary_description(stdout)
+  if type(stdout) ~= "string" or #stdout > 32768 then return end
+
+  local parts = {}
+  for line in stdout:gmatch("[^\r\n]+") do
+    local event = rex.json.decode(line)
+    if type(event) ~= "table" or type(event.type) ~= "string"
+      or event.type == "error" or event.type == "tool_use" then return end
+    if event.type == "text" then
+      if type(event.part) ~= "table" or event.part.type ~= "text" or type(event.part.text) ~= "string" then return end
+      parts[#parts + 1] = event.part.text
+    end
+  end
+
+  local response = rex.json.decode(table.concat(parts))
+  if type(response) ~= "table" or type(response.description) ~= "string" then return end
+  for key in pairs(response) do
+    if key ~= "description" then return end
+  end
+
+  local description = redact_discord_credentials(clean_text(response.description, true))
+  if not description or #description > 768 or description:find("[@<>%[%]]")
+    or description:find("```", 1, true) or description:find("~~~", 1, true)
+    or description:find("://", 1, true) or description:lower():find("www.", 1, true) then return end
+  local _, breaks = description:gsub("\n", "")
+  if breaks <= 4 then return description end
+end
+
+local function summarize(ctx, metadata)
+  for key, value in pairs(metadata) do
+    if type(value) == "string" then metadata[key] = redact_discord_credentials(value) end
+  end
+  debug_log("Capturing recent Rex pane text.")
+  local capture = pane_capture(ctx)
+  if capture then
+    debug_log("Rex capture ready (%d bytes).", #capture)
+  else
+    debug_log("Rex capture unavailable or empty; using event metadata only.")
+  end
+  local data = rex.json.encode({ event = metadata, capture = capture })
+  local failure = "could not encode prompt context"
+  if data then
+    debug_log("Running OpenCode summary.")
+    local result = rex.exec({
+      "opencode", "run", "--standalone", "--format", "json",
+      "--agent", "rex-discord-summary", "--model", model, "--title", "Rex Discord status",
+    }, {
+      -- Keep context off the command line and avoid @file-style prompt references.
+      stdin = "Summarize this Rex report (JSON data):\n" .. data:gsub("@", "\\u0040"),
+      env = { DISCORD_BOT_TOKEN = false, DISCORD_CHANNEL_ID = false },
+      stderr = false,
+      timeout = 15,
+    })
+    if not result then
+      failure = "could not start OpenCode"
+    elseif result.timed_out then
+      failure = "timed out"
+    elseif not result.ok then
+      failure = type(result.code) == "number" and string.format("exit code %d", result.code) or "process failed"
+    else
+      local description = summary_description(result.stdout)
+      if description then
+        debug_log("OpenCode summary accepted (%d bytes).", #description)
+        return description
+      end
+      failure = "invalid summary output"
+    end
+  end
+  debug_log("OpenCode summary failed: %s.", failure)
+  rex.log("warn", "OpenCode summary unavailable; using the reported Rex status.")
+end
+
 local function discord_embed(app, ctx, ev, elapsed)
   local record = ev.record
   local status = statuses[record.state]
+  local title = clean_line(record.title, 192)
   local fields = {}
   local function add_field(name, value, inline)
     if value then fields[#fields + 1] = { name = name, value = value, inline = inline } end
@@ -172,40 +308,51 @@ local function discord_embed(app, ctx, ev, elapsed)
   add_field("Location", label)
   add_field("Working directory", working_directory(ctx))
   add_field("Elapsed", elapsed and format_elapsed(elapsed), true)
+  local wait, progress
   if record.state == "blocked" then
-    add_field("Waiting for", waiting_for[record.kind], true)
-    local progress = record.progress
-    if type(progress) == "number" and progress % 1 == 0 and progress >= 0 and progress <= 100 then
-      add_field("Progress", string.format("%d%%", progress), true)
+    wait = waiting_for[record.kind]
+    add_field("Waiting for", wait, true)
+    local reported = record.progress
+    if type(reported) == "number" and reported % 1 == 0 and reported >= 0 and reported <= 100 then
+      progress = reported
+      add_field("Progress", string.format("%d%%", reported), true)
     end
   end
 
+  local metadata = {
+    app = app, state = record.state, title = title, message = clean_line(record.msg, 1024),
+    waiting_for = wait, progress = progress, elapsed_seconds = elapsed,
+  }
   local details = {}
   -- Budget for Markdown escapes as well as the raw IDs in one 1024-character field.
-  local function add_detail(name, value, limit)
+  local function add_detail(key, name, value, limit)
     if type(value) == "string" and #value <= (limit or 64) and value:match("^[A-Za-z0-9_./+:%-]+$") then
       details[#details + 1] = name .. ": " .. escape_label(value)
+      metadata[key] = value
     end
   end
-  add_detail("Event", event_name)
-  add_detail("Reason", ev.reason)
-  add_detail("Session ID", ctx.session_id)
-  add_detail("Tab ID", window_id)
-  add_detail("Block ID", ctx.block_id)
-  add_detail("Record ID", ev.id == "" and "root" or ev.id, 128)
+  add_detail("name", "Event", event_name)
+  add_detail("reason", "Reason", ev.reason)
+  add_detail("session_id", "Session ID", ctx.session_id)
+  add_detail("window_id", "Tab ID", window_id)
+  add_detail("block_id", "Block ID", ctx.block_id)
+  add_detail("record_id", "Record ID", ev.id == "" and "root" or ev.id, 128)
   add_field("Details", table.concat(details, " · "))
 
   return {
-    title = status.label .. " · " .. (clean_line(record.title, 192) or app),
+    title = status.label .. " · " .. (title or app),
     color = status.color,
-    description = format_status_message(record.msg),
+    description = (model and summarize(ctx, metadata)) or format_status_message(record.msg),
     fields = fields,
     footer = { text = "Rex · " .. app },
   }
 end
 
 local function notify_discord(app, ctx, ev, elapsed)
-  if not token then return end
+  if not token then
+    debug_log("Discord POST skipped: no valid Discord configuration.")
+    return
+  end
 
   local embed = rex.json.encode(discord_embed(app, ctx, ev, elapsed))
   if not embed then
@@ -217,6 +364,7 @@ local function notify_discord(app, ctx, ev, elapsed)
   local curl_data = payload:gsub('[\r\n\\"]', {
     ["\r"] = "\\r", ["\n"] = "\\n", ["\\"] = "\\\\", ['"'] = '\\"',
   })
+  debug_log("Sending Discord POST.")
   local result = rex.exec({
     "curl", "--disable", "--silent", "--output", "/dev/null",
     "--write-out", "%{http_code}", "--connect-timeout", "3", "--max-time", "5",
@@ -240,14 +388,24 @@ local function notify_discord(app, ctx, ev, elapsed)
   elseif not result.stdout:match("^2%d%d$") then
     local code = result.stdout:match("^%d%d%d$")
     rex.log("warn", "Discord notification failed: " .. (code and "HTTP " .. code or "missing HTTP status") .. ".")
+  else
+    debug_log("Discord POST succeeded: HTTP %s.", result.stdout)
   end
 end
 
 rex.on(event_name, function(ctx, ev)
   local record = ev.record
-  if type(record) ~= "table" then return end
+  if type(record) ~= "table" then
+    debug_log("Rex event ignored: missing status record.")
+    return
+  end
   local elapsed = observe_status(ctx, ev)
-  if not statuses[record.state] then return end
+  if not statuses[record.state] then
+    debug_log(record.state == "working" and "Rex status observed: working (no notification)."
+      or "Rex event ignored: not a reportable status.")
+    return
+  end
+  debug_log("Rex status received: %s.", record.state)
 
   local app = record.app
   if type(app) ~= "string" or #app > 32 or not app:match("^[A-Za-z0-9_.+%-]+$") then
@@ -267,3 +425,6 @@ rex.on("terminal.program_status_removed", function(ctx, ev)
     if index then table.remove(starts, index) end
   end
 end)
+
+debug_log("Listening for %s (Discord %s; OpenCode %s).", event_name,
+  token and "enabled" or "disabled", model and "enabled" or "disabled")

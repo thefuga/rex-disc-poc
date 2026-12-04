@@ -1,4 +1,4 @@
--- Run with Lua 5.1 or LuaJIT. Rex, curl, and credentials are mocked.
+-- Run with Lua 5.1 or LuaJIT. Rex, curl, OpenCode, and credentials are mocked.
 local ctx = { block_id = "block:example", session_id = "session:example" }
 local event_name = "terminal.program_status_changed"
 local now = 1000
@@ -13,6 +13,9 @@ local dotenv = {
 local env = { HOME = "/home/example" }
 local reported_pwd = "file://fixture.invalid/home/example/work/CI%20build%20%5Bdemo%5D"
 local requests, notifications, warnings = {}, {}, {}
+local debug_logs = {}
+local captures, runs, capture_replies, decoded = {}, {}, {}, {}
+local opencode_reply, encoded_context, captured_context
 local handlers = {}
 local reply = { ok = true, stdout = "200" }
 local encoded_embed = [[{"title":"A \"quote\" and a \\ backslash","description":"A line\n"}]]
@@ -58,22 +61,41 @@ rex = {
   },
   block = {
     call = function(creator, method, args)
-      assert(creator == "com.superlogical.terminal" and method == "pwd")
+      assert(creator == "com.superlogical.terminal")
+      if method == "format" or method == "blob_read" then
+        captures[#captures + 1] = { method = method, args = args }
+        return capture_replies[method]
+      end
+      assert(method == "pwd")
       if args.session_id ~= ctx.session_id or args.block_id ~= ctx.block_id then return nil end
       return { pwd = reported_pwd }
     end,
   },
   json = {
     encode = function(embed)
+      if embed.event then
+        captured_context = embed
+        return encoded_context
+      end
       captured_embed = embed
       return encoded_embed
     end,
+    decode = function(text) return decoded[text] end,
   },
   exec = function(argv, opts)
+    if argv[1] == "opencode" then
+      runs[#runs + 1] = { argv = argv, opts = opts }
+      return opencode_reply, "private OpenCode diagnostic"
+    end
+    assert(argv[1] == "curl")
     requests[#requests + 1] = { argv = argv, opts = opts, embed = captured_embed }
     return reply, "private diagnostic"
   end,
   log = function(level, message)
+    if level == "info" then
+      debug_logs[#debug_logs + 1] = message
+      return
+    end
     assert(level == "warn")
     warnings[#warnings + 1] = message
   end,
@@ -232,5 +254,160 @@ assert(field(requests[14].embed, "Working directory") == "\\~", "shorten the hom
 reported_pwd = nil
 emit("done", "fixture-app")
 assert(not field(requests[15].embed, "Working directory"), "omit the field when the pane has not reported a path")
+
+assert(#captures == 0 and #runs == 0, "capture and OpenCode are opt-in")
+dotenv = { "REX_DISCORD_OPENCODE=1" }
+reported_pwd = env.HOME
+dofile("listener.lua")
+
+local function model_stdout(text, response)
+  decoded[text] = response
+  local function text_event(fragment)
+    local escaped = fragment:gsub('[\r\n\\"]', { ["\r"] = "\\r", ["\n"] = "\\n", ["\\"] = "\\\\", ['"'] = '\\"' })
+    local line = '{"type":"text","part":{"type":"text","text":"' .. escaped .. '"}}'
+    decoded[line] = { type = "text", part = { type = "text", text = fragment } }
+    return line .. "\n"
+  end
+  local step = '{"type":"step_start"}'
+  decoded[step] = { type = "step_start" }
+  local split = math.floor(#text / 2)
+  return step .. "\n" .. text_event(text:sub(1, split)) .. text_event(text:sub(split + 1))
+end
+
+local description = "**Status:** An answer is needed.\n- Check the Rex pane."
+local good_output = model_stdout([[{"description":"**Status:** An answer is needed.\n- Check the Rex pane."}]],
+  { description = description })
+opencode_reply = { ok = true, stdout = good_output }
+encoded_context = [[{"event":{},"capture":"@fixture.txt"}]]
+capture_replies.format = { content = "Old unrelated output", id = 8, total = 10000 }
+capture_replies.blob_read = {
+  eof = true,
+  data = "Fixture question appeared.\n@fixture.txt\t" .. env.DISCORD_BOT_TOKEN .. " " .. channel .. "\027",
+}
+
+emit("working", "fixture-app")
+assert(#captures == 0 and #runs == 0, "do not summarize working events")
+now = now + 5
+emit("blocked", "fixture-app", "Waiting for input", "Synthetic task")
+assert(#requests == 16 and #runs == 1 and #captures == 2)
+local format, tail = captures[1], captures[2]
+assert(format.method == "format" and format.args.args.format == "text" and format.args.args.max_bytes == 3072)
+assert(tail.method == "blob_read" and tail.args.args.id == 8 and tail.args.args.offset == 10000 - 3072,
+  "use the latest bytes of the same snapshot, not its prefix")
+for _, capture in ipairs(captures) do
+  assert(capture.args.session_id == ctx.session_id and capture.args.block_id == ctx.block_id,
+    "capture the event's pane, not the focused pane")
+end
+local event = captured_context.event
+assert(event.name == event_name and event.reason == "report" and event.state == "blocked")
+assert(event.app == "fixture-app" and event.title == "Synthetic task" and event.message == "Waiting for input")
+assert(event.session_id == ctx.session_id and event.block_id == ctx.block_id and event.window_id == "window:example")
+assert(event.record_id == "fixture/job" and event.waiting_for == "An answer" and event.progress == 25 and event.elapsed_seconds == 5)
+assert(captured_context.capture == "Fixture question appeared.\n@fixture.txt (redacted) (redacted)")
+local argv, opts = runs[1].argv, runs[1].opts
+assert(argv[2] == "run" and argv[3] == "--standalone")
+assert(arg_value(argv, "--agent") == "rex-discord-summary" and arg_value(argv, "--format") == "json")
+assert(arg_value(argv, "--model") == "openai/gpt-6-luna#none")
+assert(opts.timeout == 15 and opts.stderr == false and opts.env.DISCORD_BOT_TOKEN == false and opts.env.DISCORD_CHANNEL_ID == false)
+assert(opts.stdin:find([["capture":"\u0040fixture.txt"]], 1, true))
+for _, arg in ipairs(argv) do assert(not arg:find("fixture.txt", 1, true), "keep the prompt off argv") end
+local embed = requests[16].embed
+assert(embed.description == description and embed.title == "Blocked · Synthetic task")
+assert(field(embed, "Elapsed") == "5s" and field(embed, "Waiting for") == "An answer")
+assert(#warnings == 4, "successful summaries do not warn")
+
+env.REX_DISCORD_OPENCODE_MODEL = "fixture/small#fast"
+dofile("listener.lua")
+capture_replies.blob_read = { eof = true, data = "🎉" .. string.rep("x", 3070) }
+emit("done", "fixture-app")
+assert(captured_context.capture == string.rep("x", 3070), "cap the capture without splitting UTF-8")
+capture_replies.blob_read = nil
+emit("done", "fixture-app")
+assert(arg_value(runs[#runs].argv, "--model") == "fixture/small#fast")
+assert(captured_context.capture == nil and requests[#requests].embed.description == description,
+  "a failed capture still allows a summary from metadata alone")
+
+local error_event = '{"type":"error"}'
+decoded[error_event] = { type = "error" }
+local function assert_fallback(response)
+  opencode_reply = response
+  local count, warning_count = #requests, #warnings
+  emit("error", "fixture-app", "Fixture failure")
+  assert(#requests == count + 1 and requests[#requests].embed.description == "```\nFixture failure\n```",
+    "an unavailable or invalid summary must not prevent the fallback POST")
+  assert(#warnings == warning_count + 1 and not warnings[#warnings]:find("private", 1, true))
+end
+assert_fallback(nil) -- Executable missing.
+assert_fallback({ ok = false, timed_out = true })
+assert_fallback({ ok = false, stdout = good_output })
+assert_fallback({ ok = true, stdout = "not NDJSON" })
+assert_fallback({ ok = true, stdout = good_output .. error_event .. "\n" })
+assert_fallback({ ok = true, stdout = model_stdout("not a JSON response") })
+assert_fallback({ ok = true, stdout = model_stdout([[{"description":" "}]], { description = " " }) })
+assert_fallback({ ok = true, stdout = model_stdout([[{"description":"<@123>"}]], { description = "<@123>" }) })
+local too_long = string.rep("x", 769)
+assert_fallback({ ok = true, stdout = model_stdout('{"description":"' .. too_long .. '"}', { description = too_long }) })
+
+env.REX_DISCORD_OPENCODE = "0"
+dofile("listener.lua")
+local capture_count, run_count = #captures, #runs
+emit("done", "fixture-app", "Done without a model")
+assert(#captures == capture_count and #runs == run_count, "environment settings override .env")
+assert(requests[#requests].embed.description == "```\nDone without a model\n```")
+
+assert(#debug_logs == 0, "debug logs are off by default, even with OpenCode enabled")
+dotenv[#dotenv + 1] = "REX_DISCORD_DEBUG=1"
+env.REX_DISCORD_OPENCODE = "1"
+capture_replies.format = { content = "private-capture " .. env.DISCORD_BOT_TOKEN .. " " .. channel }
+opencode_reply = { ok = true, stdout = good_output }
+dofile("listener.lua")
+handlers[event_name](ctx, {})
+emit("working", "fixture-app")
+emit("done", "fixture-app", "private-status", "private-title")
+
+local function expect_debug(fragment, after)
+  for i = (after or 0) + 1, #debug_logs do
+    if debug_logs[i]:find(fragment, 1, true) then return i end
+  end
+  error("missing debug line: " .. fragment)
+end
+
+local last_log = 0
+for _, fragment in ipairs({
+  "Listening for terminal.program_status_changed (Discord enabled; OpenCode enabled)",
+  "Rex event ignored: missing status record",
+  "Rex status observed: working",
+  "Rex status received: done",
+  "Capturing recent Rex pane text",
+  "Rex capture ready (",
+  "Running OpenCode summary",
+  "OpenCode summary accepted (",
+  "Sending Discord POST",
+  "Discord POST succeeded: HTTP 200",
+}) do
+  last_log = expect_debug(fragment, last_log)
+end
+
+capture_replies.format = nil
+opencode_reply = { ok = false, timed_out = true }
+reply = { ok = true, stdout = "429" }
+emit("error", "fixture-app", "private-status")
+last_log = expect_debug("Rex capture unavailable or empty", last_log)
+last_log = expect_debug("OpenCode summary failed: timed out", last_log)
+expect_debug("Sending Discord POST", last_log)
+assert(warnings[#warnings]:find("HTTP 429", 1, true), "HTTP failures still warn")
+local trace = table.concat(debug_logs, "\n")
+for _, sensitive in ipairs({
+  token, env.DISCORD_BOT_TOKEN, channel, ctx.session_id, ctx.block_id,
+  "private-capture", "private-status", "private-title", description, "private OpenCode diagnostic",
+}) do
+  assert(not trace:find(sensitive, 1, true), "debug logs must not disclose event or request content")
+end
+
+env.REX_DISCORD_DEBUG = "0"
+last_log = #debug_logs
+dofile("listener.lua")
+emit("done", "fixture-app")
+assert(#debug_logs == last_log, "the environment can turn off debug logs configured in .env")
 
 print("listener tests passed")
